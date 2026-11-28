@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/tidwall/gjson"
@@ -59,12 +60,13 @@ func FromBodyCandidates(routePath, contentType string, body []byte) []string {
 	doc := TrimUTF8BOM(body)
 	if LooksLikeJSON(doc) {
 		// 按内容识别 JSON，不看 Content-Type：JSON handler 不校验请求头，且宽容
-		// 读取会剥掉 BOM，两者都不能成为绕过准入的手段。gjson 只读首个顶层值。
-		topLevel = jsonModelCandidates(doc)
-		session = jsonSessionModelCandidates(doc)
+		// 读取会剥掉 BOM，两者都不能成为绕过准入的手段。解析根节点后复用它收集全部候选。
+		// 同步解析时复用请求字节，返回的模型名独立拥有字符串。
+		root := gjson.Parse(unsafe.String(unsafe.SliceData(doc), len(doc)))
+		topLevel = jsonModelCandidates(root)
+		session = jsonSessionModelCandidates(root)
 		if isInteractionsRoute(routePath) {
-			root := gjson.ParseBytes(doc)
-			agents = append(jsonKeyCandidates(doc, "agent"), jsonPathCandidates(root, []string{"agent_config", "model"})...)
+			agents = append(jsonPathCandidates(root, []string{"agent"}), jsonPathCandidates(root, []string{"agent_config", "model"})...)
 			agents = append(agents, jsonPathCandidates(root, []string{"agentConfig", "model"})...)
 		} else if isGeminiAgentOrTriggerRoute(routePath) {
 			for _, key := range []string{
@@ -81,7 +83,7 @@ func FromBodyCandidates(routePath, contentType string, body []byte) []string {
 				"bidi_generate_content_setup.model",
 				"bidiGenerateContentSetup.model",
 			} {
-				agents = append(agents, jsonPathCandidates(gjson.ParseBytes(doc), strings.Split(key, "."))...)
+				agents = append(agents, jsonPathCandidates(root, strings.Split(key, "."))...)
 			}
 		}
 	}
@@ -190,14 +192,12 @@ func jsonModelWithPaths(body []byte, paths []string) (string, string) {
 
 // jsonModelCandidates 返回顶层所有键名大小写不敏感等于 "model" 的字符串值，
 // 按出现顺序保留重复（覆盖 gjson 首匹配与 encoding/json 末值绑定两类解析器）。
-func jsonModelCandidates(body []byte) []string {
-	return jsonKeyCandidates(body, "model")
+func jsonModelCandidates(root gjson.Result) []string {
+	return jsonPathCandidates(root, []string{"model"})
 }
 
-func jsonKeyCandidates(body []byte, targetKey string) []string {
-	return jsonPathCandidates(gjson.ParseBytes(body), []string{targetKey})
-}
-
+// jsonPathCandidates 在每一级对象中按键名大小写不敏感地收集路径值，
+// 保留重复键并复制字符串，避免结果引用可复用的请求体缓冲区。
 func jsonPathCandidates(node gjson.Result, segments []string) []string {
 	if len(segments) == 0 || !node.Exists() {
 		return nil
@@ -211,7 +211,7 @@ func jsonPathCandidates(node gjson.Result, segments []string) []string {
 		if len(segments) == 1 {
 			if value.Type == gjson.String {
 				if trimmed := strings.TrimSpace(value.String()); trimmed != "" {
-					out = append(out, trimmed)
+					out = append(out, strings.Clone(trimmed))
 				}
 			}
 			return true
@@ -224,16 +224,16 @@ func jsonPathCandidates(node gjson.Result, segments []string) []string {
 
 // jsonSessionModelCandidates 返回每个顶层 "session"（大小写不敏感）对象内
 // 所有键名大小写不敏感等于 "model" 的字符串值。
-func jsonSessionModelCandidates(body []byte) []string {
+func jsonSessionModelCandidates(root gjson.Result) []string {
 	var out []string
-	gjson.ParseBytes(body).ForEach(func(key, value gjson.Result) bool {
+	root.ForEach(func(key, value gjson.Result) bool {
 		if !strings.EqualFold(key.String(), "session") {
 			return true
 		}
 		value.ForEach(func(sessionKey, sessionValue gjson.Result) bool {
 			if sessionValue.Type == gjson.String && strings.EqualFold(sessionKey.String(), "model") {
 				if trimmed := strings.TrimSpace(sessionValue.String()); trimmed != "" {
-					out = append(out, trimmed)
+					out = append(out, strings.Clone(trimmed))
 				}
 			}
 			return true
@@ -247,7 +247,7 @@ func jsonSessionModelCandidates(body []byte) []string {
 func sessionModelCandidates(rawSessions []string) []string {
 	var out []string
 	for _, raw := range rawSessions {
-		out = append(out, jsonModelCandidates([]byte(raw))...)
+		out = append(out, jsonModelCandidates(gjson.Parse(raw))...)
 	}
 	return out
 }
