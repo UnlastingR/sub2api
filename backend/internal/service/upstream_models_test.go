@@ -267,6 +267,66 @@ func TestSyncUpstreamModelCatalogGeminiFollowsPageToken(t *testing.T) {
 	require.Equal(t, "gemini-key", upstream.requests[1].Header.Get("x-goog-api-key"))
 }
 
+func TestSyncUpstreamModelCatalogGeminiUsesNativeLimitsAndGoogleRegistry(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		vertexModelsJSONResponse(http.StatusOK, `{"models":[
+			{"name":"models/gemini-4-argon","inputTokenLimit":1048576,"outputTokenLimit":32768,"thinking":true},
+			{"name":"models/gemini-2.5-flash-lite","inputTokenLimit":1048576,"outputTokenLimit":65536,"thinking":true},
+			{"name":"models/gemini-2.5-flash-image","inputTokenLimit":32768,"outputTokenLimit":32768,"thinking":false},
+			{"name":"models/gemini-decision-1","inputTokenLimit":262144,"outputTokenLimit":1}
+		]}`),
+		vertexModelsJSONResponse(http.StatusOK, `{
+			"google":{"models":{
+				"gemini-4-argon":{"id":"gemini-4-argon","reasoning":true,"modalities":{"input":["text","image","audio","video"]},"limit":{"context":1048576,"output":65536},"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]},
+				"gemini-2.5-flash-lite":{"id":"gemini-2.5-flash-lite","reasoning":true,"modalities":{"input":["text","image"]},"reasoning_options":[{"type":"toggle"},{"type":"budget_tokens","min":512,"max":24576}]},
+				"gemini-2.5-flash-image":{"id":"gemini-2.5-flash-image","reasoning":true,"modalities":{"input":["text","image"]},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}},
+			"google-vertex":{"models":{"gemini-4-argon":{"id":"gemini-4-argon","modalities":{"input":["text"]}}}}
+		}`),
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig(), accountRepo: repo}
+	account := &Account{ID: 592, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "gemini-key"}}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"gemini-4-argon", "gemini-2.5-flash-lite", "gemini-2.5-flash-image", "gemini-decision-1"}, catalog.Models)
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, modelsDevRegistryURL, upstream.requests[1].URL.String())
+	require.Empty(t, upstream.requests[1].Header.Get("x-goog-api-key"))
+
+	argon := catalog.Metadata["gemini-4-argon"]
+	require.EqualValues(t, 1048576, argon.ContextWindow)
+	require.EqualValues(t, 32768, argon.MaxOutputTokens)
+	require.Equal(t, []string{"text", "image", "audio"}, argon.InputModalities)
+	require.Equal(t, []string{"low", "medium", "high"}, argon.SupportedReasoningLevels)
+	require.Equal(t, []string{"none", "low", "medium", "high"}, catalog.Metadata["gemini-2.5-flash-lite"].SupportedReasoningLevels)
+
+	image := catalog.Metadata["gemini-2.5-flash-image"]
+	require.Equal(t, new(false), image.Reasoning)
+	require.Empty(t, image.SupportedReasoningLevels)
+	decision := catalog.Metadata["gemini-decision-1"]
+	require.EqualValues(t, 262144, decision.ContextWindow)
+	require.EqualValues(t, 1, decision.MaxOutputTokens)
+	require.Nil(t, decision.Reasoning)
+	require.Empty(t, decision.InputModalities)
+
+	snapshot, ok := repo.updates[UpstreamModelMetadataExtraKey].(UpstreamModelMetadataSnapshot)
+	require.True(t, ok)
+	require.Equal(t, int64(592), repo.accountID)
+	require.Equal(t, argon, snapshot.Models["gemini-4-argon"])
+	require.NotContains(t, snapshot.Models, "gemini-decision-1")
+	require.Len(t, catalog.Warnings, 1)
+	require.Equal(t, UpstreamModelMetadataPartialCode, catalog.Warnings[0].Code)
+}
+
+func TestGeminiReasoningLevelsFromModelsDevBudgetRequiresCurrentModelSupport(t *testing.T) {
+	options := []modelsDevReasoningOption{{Type: "budget_tokens", Min: new(128), Max: new(32768)}}
+	require.Equal(t, []string{"low", "medium", "high"}, geminiReasoningLevelsFromModelsDevBudget("gemini-2.5-pro", options))
+	require.Empty(t, geminiReasoningLevelsFromModelsDevBudget("gemini-3.8-flash", options))
+	require.Empty(t, geminiReasoningLevelsFromModelsDevBudget("gemini-2.5-flash-high", options))
+}
+
 func TestSyncUpstreamModelCatalogGeminiRejectsIncompletePagination(t *testing.T) {
 	const firstPage = `{"models":[{"name":"models/gemini-4-flash"}],"nextPageToken":"next"}`
 	for _, test := range []struct {

@@ -95,6 +95,8 @@ type modelsDevModel struct {
 type modelsDevReasoningOption struct {
 	Type   string `json:"type"`
 	Values []any  `json:"values"`
+	Min    *int   `json:"min"`
+	Max    *int   `json:"max"`
 }
 
 type modelsDevModalities struct {
@@ -513,13 +515,15 @@ func mergeUpstreamModelMetadata(primary, fallback UpstreamModelMetadata) (Upstre
 		merged.Reasoning = &reasoning
 		changed = true
 	}
-	if strings.TrimSpace(merged.DefaultReasoningLevel) == "" && strings.TrimSpace(fallback.DefaultReasoningLevel) != "" {
-		merged.DefaultReasoningLevel = strings.TrimSpace(fallback.DefaultReasoningLevel)
-		changed = true
-	}
-	if len(merged.SupportedReasoningLevels) == 0 && len(fallback.SupportedReasoningLevels) > 0 {
-		merged.SupportedReasoningLevels = append([]string(nil), fallback.SupportedReasoningLevels...)
-		changed = true
+	if merged.Reasoning == nil || *merged.Reasoning {
+		if strings.TrimSpace(merged.DefaultReasoningLevel) == "" && strings.TrimSpace(fallback.DefaultReasoningLevel) != "" {
+			merged.DefaultReasoningLevel = strings.TrimSpace(fallback.DefaultReasoningLevel)
+			changed = true
+		}
+		if len(merged.SupportedReasoningLevels) == 0 && len(fallback.SupportedReasoningLevels) > 0 {
+			merged.SupportedReasoningLevels = append([]string(nil), fallback.SupportedReasoningLevels...)
+			changed = true
+		}
 	}
 	if len(merged.InputModalities) == 0 && len(fallback.InputModalities) > 0 {
 		merged.InputModalities = append([]string(nil), fallback.InputModalities...)
@@ -575,6 +579,9 @@ func (s *AccountTestService) fetchModelsDevMetadata(
 			continue
 		}
 		entry := upstreamMetadataFromModelsDevModel(modelID, model)
+		if provider.ID == "google" && entry.Reasoning != nil && *entry.Reasoning && len(entry.SupportedReasoningLevels) == 0 {
+			entry.SupportedReasoningLevels = geminiReasoningLevelsFromModelsDevBudget(modelID, model.ReasoningOptions)
+		}
 		if upstreamModelMetadataIsUseful(entry) {
 			metadata[modelID] = entry
 		}
@@ -673,6 +680,40 @@ func reasoningLevelsFromModelsDevOptions(options []modelsDevReasoningOption) []s
 	return normalizeReasoningLevels(levels)
 }
 
+// geminiReasoningLevelsFromModelsDevBudget advertises the compatibility
+// gateway's effort levels only when their Gemini 2.5 budgets are supported.
+func geminiReasoningLevelsFromModelsDevBudget(modelID string, options []modelsDevReasoningOption) []string {
+	if geminiThinkingParamForModel(modelID) != geminiThinkingParamBudget || geminiModelNameCarriesThinkingTier(modelID) {
+		return nil
+	}
+
+	var minBudget, maxBudget *int
+	canToggle := false
+	for _, option := range options {
+		switch strings.ToLower(strings.TrimSpace(option.Type)) {
+		case "budget_tokens":
+			minBudget, maxBudget = option.Min, option.Max
+		case "toggle":
+			canToggle = true
+		}
+	}
+	if minBudget == nil || maxBudget == nil || *minBudget < 0 || *maxBudget <= 0 || *maxBudget < *minBudget {
+		return nil
+	}
+
+	levels := make([]string, 0, 4)
+	if disabledBudget, ok := geminiThinkingBudgetFor(modelID, claudeThinkingIntent{tier: "minimal"}); ok && disabledBudget == 0 && (canToggle || *minBudget == 0) {
+		levels = append(levels, "none")
+	}
+	for _, tier := range []string{"low", "medium", "high"} {
+		budget, ok := geminiThinkingBudgetFor(modelID, claudeThinkingIntent{tier: tier})
+		if ok && budget >= *minBudget && budget <= *maxBudget {
+			levels = append(levels, tier)
+		}
+	}
+	return levels
+}
+
 func upstreamModelRegistryBaseURL(account *Account) string {
 	if account == nil {
 		return ""
@@ -741,6 +782,8 @@ func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, ac
 	switch host {
 	case "api.anthropic.com":
 		providerID = "anthropic"
+	case "generativelanguage.googleapis.com":
+		providerID = "google"
 	case "api.openai.com", "chatgpt.com":
 		providerID = "openai"
 	case "opencode.ai":
@@ -1568,6 +1611,9 @@ type upstreamModelCapabilityEntry struct {
 	ThinkingBudget           *int64                     `json:"thinkingBudget"`
 	MaxTokens                int64                      `json:"maxTokens"`
 	MaxOutputTokensCamel     int64                      `json:"maxOutputTokens"`
+	InputTokenLimit          int64                      `json:"inputTokenLimit"`
+	OutputTokenLimit         int64                      `json:"outputTokenLimit"`
+	Thinking                 *bool                      `json:"thinking"`
 }
 
 func extractUpstreamModelIDs(body []byte) ([]string, error) {
@@ -1661,6 +1707,9 @@ func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapa
 	if reasoning == nil {
 		reasoning = entry.SupportsThinking
 	}
+	if reasoning == nil {
+		reasoning = entry.Thinking
+	}
 	if len(levels) == 0 && entry.SupportsThinking != nil && *entry.SupportsThinking {
 		level := "high"
 		fixedLevel := normalizeReasoningLevel(modelID[strings.LastIndex(modelID, "-")+1:])
@@ -1711,12 +1760,18 @@ func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapa
 	if contextWindow <= 0 {
 		contextWindow = entry.MaxTokens
 	}
+	if contextWindow <= 0 {
+		contextWindow = entry.InputTokenLimit
+	}
 	maxOutputTokens := entry.MaxOutputTokens
 	if maxOutputTokens <= 0 {
 		maxOutputTokens = entry.Limit.Output
 	}
 	if maxOutputTokens <= 0 {
 		maxOutputTokens = entry.MaxOutputTokensCamel
+	}
+	if maxOutputTokens <= 0 {
+		maxOutputTokens = entry.OutputTokenLimit
 	}
 	defaultReasoningLevel := normalizeReasoningLevel(entry.DefaultReasoningLevel)
 	if defaultReasoningLevel == "" && len(levels) > 0 {
