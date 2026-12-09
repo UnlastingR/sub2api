@@ -238,6 +238,67 @@ func TestBuildGeminiModelsURL(t *testing.T) {
 	require.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models", buildGeminiModelsURL("https://generativelanguage.googleapis.com/v1beta/models"))
 }
 
+func TestSyncUpstreamModelCatalogGeminiFollowsPageToken(t *testing.T) {
+	// AI Studio lists the dedicated Decisions model on a later page.
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		vertexModelsJSONResponse(http.StatusOK, `{
+			"models":[{"name":"models/gemini-4-flash","reasoning":false,"input_modalities":["text"],"context_window":65536}],
+			"nextPageToken":"abc+/=&"
+		}`),
+		vertexModelsJSONResponse(http.StatusOK, `{
+			"models":[
+				{"name":"models/gemini-4-flash","reasoning":false,"input_modalities":["text"],"context_window":65536},
+				{"name":"models/gemini-decision-1","displayName":"Gemini Decision 1","reasoning":false,"input_modalities":["text"],
+				 "context_window":32768,"supportedGenerationMethods":["createDecision"]}
+			]
+		}`),
+	}}
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "gemini-key"}}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gemini-4-flash", "gemini-decision-1"}, catalog.Models)
+	require.Equal(t, "Gemini Decision 1", catalog.Metadata["gemini-decision-1"].DisplayName)
+	require.EqualValues(t, 32768, catalog.Metadata["gemini-decision-1"].ContextWindow)
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models", upstream.requests[0].URL.String())
+	require.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models?pageToken=abc%2B%2F%3D%26", upstream.requests[1].URL.String())
+	require.Equal(t, "gemini-key", upstream.requests[1].Header.Get("x-goog-api-key"))
+}
+
+func TestSyncUpstreamModelCatalogGeminiRejectsIncompletePagination(t *testing.T) {
+	const firstPage = `{"models":[{"name":"models/gemini-4-flash"}],"nextPageToken":"next"}`
+	for _, test := range []struct {
+		name       string
+		statusCode int
+		body       string
+		wantError  string
+	}{
+		{"repeated token", http.StatusOK, firstPage, "Upstream repeated a model list page token"},
+		{"later 404", http.StatusNotFound, "{}", "Failed to fetch the next upstream model list page"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				vertexModelsJSONResponse(http.StatusOK, firstPage),
+				vertexModelsJSONResponse(test.statusCode, test.body),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+			account := &Account{Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				"api_key":       "gemini-key",
+				"model_mapping": map[string]any{"gemini-4-flash": "gemini-4-flash"},
+			}}
+
+			catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+			require.Nil(t, catalog)
+			var syncErr *UpstreamModelSyncError
+			require.ErrorAs(t, err, &syncErr)
+			require.Equal(t, test.wantError, syncErr.SafeMessage())
+			require.Len(t, upstream.requests, 2)
+		})
+	}
+}
+
 func TestExtractUpstreamModelIDs(t *testing.T) {
 	t.Parallel()
 

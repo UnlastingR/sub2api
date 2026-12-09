@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -27,6 +28,7 @@ const (
 	UpstreamModelMetadataIncompleteCode       = "upstream_model_metadata_incomplete"
 	UpstreamModelMetadataPartialCode          = "upstream_model_metadata_partial"
 
+	geminiUpstreamModelsMaxPages     = 20
 	vertexPublisherModelsPageSize    = 300
 	vertexPublisherModelsMaxPages    = 20
 	vertexGooglePublisherModelPrefix = "publishers/google/models/"
@@ -837,6 +839,13 @@ func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, 
 		return nil, nil, req, err
 	}
 
+	if account.IsGemini() {
+		body, err = s.readGeminiUpstreamModelPages(req, account, body)
+		if err != nil {
+			return nil, nil, req, err
+		}
+	}
+
 	extractModels := extractUpstreamModelIDs
 	if account.IsGrok() {
 		extractModels = extractGrokUpstreamModelIDs
@@ -853,6 +862,59 @@ func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, 
 	}
 
 	return models, body, req, nil
+}
+
+// readGeminiUpstreamModelPages collects the AI Studio list and keeps each
+// entry's metadata for capability sync. The same request supplies auth and
+// endpoint settings on every page.
+func (s *AccountTestService) readGeminiUpstreamModelPages(req *http.Request, account *Account, body []byte) ([]byte, error) {
+	nextPageToken := gjson.GetBytes(body, "nextPageToken")
+	if nextPageToken.String() == "" {
+		return body, nil
+	}
+
+	var models []json.RawMessage
+	seenTokens := make(map[string]struct{})
+	remainingBytes := resolveModelsListReadLimit(s.cfg)
+	for {
+		remainingBytes -= int64(len(body))
+		if remainingBytes < 0 {
+			return nil, newUpstreamModelSyncUpstreamError("Paginated upstream model list is too large", nil)
+		}
+
+		entries, err := extractUpstreamModelRawEntries(body)
+		if err != nil {
+			return nil, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+		}
+		models = append(models, entries...)
+
+		token := nextPageToken.String()
+		if token == "" {
+			return json.Marshal(models)
+		}
+		if nextPageToken.Type != gjson.String || !isSafeOpaquePageToken(token) {
+			return nil, newUpstreamModelSyncUpstreamError("Upstream returned an invalid model list page token", nil)
+		}
+		if _, repeated := seenTokens[token]; repeated {
+			return nil, newUpstreamModelSyncUpstreamError("Upstream repeated a model list page token", nil)
+		}
+		if len(seenTokens) >= geminiUpstreamModelsMaxPages-1 {
+			return nil, newUpstreamModelSyncUpstreamError("Upstream model list pagination did not finish", nil)
+		}
+		seenTokens[token] = struct{}{}
+
+		pageReq := req.Clone(req.Context())
+		query := pageReq.URL.Query()
+		query.Set("pageToken", token)
+		pageReq.URL.RawQuery = query.Encode()
+		body, err = s.readUpstreamModelsResponse(pageReq, account)
+		if err != nil {
+			// A failed later page must surface as an upstream failure even
+			// when its status would indicate an unsupported first page.
+			return nil, newUpstreamModelSyncUpstreamError("Failed to fetch the next upstream model list page", err)
+		}
+		nextPageToken = gjson.GetBytes(body, "nextPageToken")
+	}
 }
 
 func (s *AccountTestService) saveGrokCatalogObservation(ctx context.Context, account *Account, observation *GrokCatalogObservation) error {
