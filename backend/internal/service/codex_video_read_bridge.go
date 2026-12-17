@@ -1097,14 +1097,14 @@ func (s *OpenAIGatewayService) prepareOpenAIVideoTurnPayload(
 				return nil, "", nil, nil, &OpenAIFastBlockedError{Message: msg}
 			case BetaPolicyActionFilter:
 				delete(decoded, "service_tier")
-			case OpenAIFastPolicyActionForcePriority:
-				decoded["service_tier"] = OpenAIFastTierPriority
+			case OpenAIFastPolicyActionForcePriority, OpenAIFastPolicyActionForceFlex:
+				decoded["service_tier"] = openAIFastPolicyForcedTier(action)
 			default:
 				decoded["service_tier"] = normTier
 			}
 		}
-	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, finalModel) {
-		decoded["service_tier"] = OpenAIFastTierPriority
+	} else if forcedTier := s.forcedOpenAIFastTierForMissingTier(ctx, account, finalModel); forcedTier != "" {
+		decoded["service_tier"] = forcedTier
 	}
 
 	if input, ok := decoded["input"].([]any); ok {
