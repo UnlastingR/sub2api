@@ -67,7 +67,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 		"/webhooks":                           "webhook subscription configuration with no model prompt",
 		"/webhooks/:webhookID":                "webhook ping and signing secret rotation actions",
 		"/auth_tokens":                        "short-lived Live API token minting with no user prompt",
-		"/files":                              "media file metadata creation with no model prompt",
+		"/files":                              "Gemini file metadata or temporary MP4 staging with prompt inspection on the referencing model request",
 		"/files:register":                     "Cloud Storage file registration with no model prompt",
 		"/files/*fileAction":                  "media file control action with no model prompt",
 		"/fileSearchStores":                   "RAG vector store metadata management with no model prompt",

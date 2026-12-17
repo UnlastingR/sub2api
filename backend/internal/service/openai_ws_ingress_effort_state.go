@@ -26,8 +26,8 @@ func (s *openAIWSIngressEffortState) resolve(
 		next = *s
 	}
 
-	rawUpdate := latestResponsesInputEffort(inbound)
-	if update := latestResponsesInputEffort(outbound); update != "" {
+	_, rawUpdate := latestResponsesInputEffort(inbound, nil)
+	if _, update := latestResponsesInputEffort(outbound, recognizedResponsesEffort(model)); update != "" {
 		next.effective = normalizeOpenAIReasoningEffortForModel(update, firstNonEmpty(mappedModel, originalModel))
 		if rawUpdate != "" {
 			next.requested = normalizeReasoningEffortMappingSource(rawUpdate)
