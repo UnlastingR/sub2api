@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -298,25 +299,87 @@ func (s *OpenAIGatewayService) openAIWSLineageSessionHashFromContext(c *gin.Cont
 	return s.GenerateSessionHash(c, body)
 }
 
-// markOpenAIWSInvalidEncryptedContentLineageFromPayload 在上游以
-// invalid_encrypted_content 拒绝 payload 时记录其密文摘要并输出观测日志。
-func (s *OpenAIGatewayService) markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-	c *gin.Context,
-	payload []byte,
-	logKey string,
-	accountID int64,
-	turn int,
-) {
-	digests := collectOpenAIEncryptedContentDigestsRaw(payload)
-	if len(digests) == 0 {
-		return
+// Only trust the provider's explicit verification error, never a loose ID
+// substring. A named but unmatched item must not invalidate the entire turn.
+var rejectedEncryptedItemPattern = regexp.MustCompile(`(?i)encrypted content for item ['"]?([a-z0-9_-]+)['"]? could not be verified\b`)
+
+// named distinguishes unknown/ambiguous IDs from legacy errors with no ID.
+// Only the latter retain the existing one-shot recovery for HTTP clients.
+func rejectedEncryptedDigests(payload []byte, message string) (digests []string, named bool) {
+	matches := rejectedEncryptedItemPattern.FindAllStringSubmatch(message, 2)
+	if len(matches) == 0 {
+		lower := strings.ToLower(message)
+		if strings.Contains(lower, "encrypted content for item") || strings.Contains(lower, "item_id did not match") {
+			return nil, true
+		}
+		// Generic rejections cannot identify a particular ciphertext for future turns.
+		all := collectOpenAIEncryptedContentDigestsRaw(payload)
+		if len(all) != 1 {
+			return nil, false
+		}
+		return all, false
 	}
-	s.markOpenAIWSInvalidEncryptedContentLineage(
-		getOpenAIGroupIDFromContext(c),
-		s.openAIWSLineageSessionHashFromContext(c, payload),
-		digests,
-	)
-	logOpenAIWSModeInfo("%s account_id=%d turn=%d digests=%d", logKey, accountID, turn, len(digests))
+	if len(matches) != 1 {
+		return nil, true
+	}
+	id := matches[0][1]
+	var selected string
+	count := 0
+	input := gjson.Get(openAIWSPayloadStringView(payload), "input")
+	visit := func(item gjson.Result) {
+		if item.Get("id").String() != id {
+			return
+		}
+		count++
+		enc := item.Get("encrypted_content")
+		if openAIEncryptedLineageItemType(item.Get("type").String()) && enc.Type == gjson.String && enc.String() != "" {
+			selected = openAIEncryptedContentDigest(enc.String())
+		}
+	}
+	if input.IsArray() {
+		input.ForEach(func(_, v gjson.Result) bool { visit(v); return true })
+	} else if input.IsObject() {
+		visit(input)
+	}
+	if count != 1 || selected == "" {
+		return nil, true
+	}
+	// Lineage is keyed by ciphertext digest. A duplicate would also remove
+	// an unmentioned item on the next turn.
+	seen := 0
+	for _, d := range collectOpenAIEncryptedContentDigestsRaw(payload) {
+		if d == selected {
+			seen++
+		}
+	}
+	if seen != 1 {
+		return nil, true
+	}
+	return []string{selected}, true
+}
+
+func recoverRejectedEncryptedItems(payload []byte, req map[string]any, message string) ([]string, bool) {
+	digests, named := rejectedEncryptedDigests(payload, message)
+	if !named {
+		return digests, trimOpenAIEncryptedReasoningItems(req)
+	}
+	if len(digests) != 1 {
+		return nil, false
+	}
+	return digests, stripOpenAIInvalidEncryptedContentItems(req, map[string]struct{}{digests[0]: {}}) == 1
+}
+
+func (s *OpenAIGatewayService) markBridgeRejectedEncryption(c *gin.Context, payload []byte, message string, accountID int64, turn int) string {
+	digests, named := rejectedEncryptedDigests(payload, message)
+	if len(digests) == 0 {
+		return ""
+	}
+	s.markOpenAIWSInvalidEncryptedContentLineage(getOpenAIGroupIDFromContext(c), s.openAIWSLineageSessionHashFromContext(c, payload), digests)
+	logOpenAIWSModeInfo("ingress_ws_http_bridge_invalid_encrypted_lineage_mark account_id=%d turn=%d digests=%d", accountID, turn, len(digests))
+	if named {
+		return digests[0]
+	}
+	return ""
 }
 
 // stripSessionInvalidEncryptedContentLogged 对 payload 执行会话失效密文剥离并

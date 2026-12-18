@@ -609,6 +609,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	turnStart := time.Now()
+	encryptedRetryTried := false
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
 	for {
@@ -635,11 +636,25 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
 		_ = resp.Body.Close()
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
-		if resp.StatusCode == http.StatusBadRequest &&
-			extractUpstreamErrorCode(respBody) == openAIWSFallbackReasonInvalidEncryptedContent {
-			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-				c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
-			)
+		upstreamMessage := extractUpstreamErrorMessage(respBody)
+		code := extractUpstreamErrorCode(respBody)
+		// Some intermediaries wrap the original verification failure in an
+		// upstream_error without forwarding error.code.
+		missingCodeMismatch := code == "" && strings.Contains(upstreamMessage, "Encrypted content item_id did not match the target item id") && rejectedEncryptedItemPattern.MatchString(upstreamMessage)
+		if resp.StatusCode == http.StatusBadRequest && (code == openAIWSFallbackReasonInvalidEncryptedContent || missingCodeMismatch) {
+			digest := s.markBridgeRejectedEncryption(c, body, upstreamMessage, account.ID, turn)
+			// Only a definitive rejection before any SSE output is safe to retry.
+			if digest != "" && !encryptedRetryTried && account.Platform == PlatformOpenAI {
+				cleaned, n, cleanErr := stripOpenAIInvalidEncryptedContentRaw(body, map[string]struct{}{digest: {}})
+				if cleanErr == nil && n == 1 && gjson.GetBytes(cleaned, "input.#").Int() > 0 {
+					encryptedRetryTried = true
+					body = cleaned
+					payloadBytes = len(body)
+					rejectedFieldRetryState.remember(body)
+					logOpenAIWSModeInfo("ingress_ws_http_bridge_invalid_encrypted_retry account_id=%d turn=%d stripped_items=1", account.ID, turn)
+					continue
+				}
+			}
 		}
 		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody)
 		if retryErr != nil {
@@ -657,7 +672,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			continue
 		}
 
-		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
+		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(upstreamMessage))
 		if upstreamMsg == "" {
 			upstreamMsg = http.StatusText(resp.StatusCode)
 		}
@@ -893,9 +908,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					statusCode = openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 				}
 				if reason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMessage); reason == openAIWSFallbackReasonInvalidEncryptedContent {
-					s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-						c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
-					)
+					s.markBridgeRejectedEncryption(c, body, errMessage, account.ID, turn)
 				}
 			}
 			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
