@@ -344,7 +344,14 @@ func (h *GatewayHandler) handleGeminiAIStudioPost(c *gin.Context, isDecisions bo
 		}
 	}()
 
-	baseExclusions, err := h.gatewayService.GeminiAIStudioEndpointExclusions(c.Request.Context(), apiKey.GroupID, boundAccountID)
+	allowVertex := !isDecisions && customAgentID == "" && strings.TrimSpace(gjson.GetBytes(body, "model").String()) != ""
+	isVertex := func(account *service.Account) bool {
+		return allowVertex && account != nil && account.Platform == service.PlatformGemini && account.IsVertexServiceAccount()
+	}
+	eligibleType := func(account *service.Account) bool {
+		return service.IsGeminiAIStudioEndpointAccountType(account) || isVertex(account)
+	}
+	baseExclusions, err := h.gatewayService.GeminiEndpointExclusions(c.Request.Context(), apiKey.GroupID, boundAccountID, eligibleType)
 	if err != nil {
 		reqLog.Warn("gemini.aistudio_endpoint.list_accounts_failed", zap.Error(err))
 		googleError(c, http.StatusServiceUnavailable, "No available Gemini AI Studio accounts")
@@ -360,7 +367,7 @@ func (h *GatewayHandler) handleGeminiAIStudioPost(c *gin.Context, isDecisions bo
 	for {
 		excludedAccountIDs := mergeAccountIDSets(baseExclusions, fs.FailedAccountIDs)
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, "", modelName, excludedAccountIDs, "", int64(0))
-		if err == nil && (!service.IsGeminiAIStudioEndpointAccountType(selection.Account) || (boundAccountID > 0 && selection.Account.ID != boundAccountID)) {
+		if err == nil && (!eligibleType(selection.Account) || (boundAccountID > 0 && selection.Account.ID != boundAccountID)) {
 			badID := selection.Account.ID
 			if selection.Acquired && selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
@@ -405,7 +412,7 @@ func (h *GatewayHandler) handleGeminiAIStudioPost(c *gin.Context, isDecisions bo
 		}
 		admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 		latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
-		if vetoed || !service.IsGeminiAIStudioEndpointAccount(latest) {
+		if vetoed || !(service.IsGeminiAIStudioEndpointAccount(latest) || isVertex(latest)) {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -512,6 +519,8 @@ func (h *GatewayHandler) handleGeminiAIStudioPost(c *gin.Context, isDecisions bo
 		}
 		if isDecisions {
 			result, err = h.geminiCompatService.ForwardDecisions(requestCtx, c, account, modelName, mappedModel, body)
+		} else if isVertex(account) {
+			result, interactionID, err = h.geminiCompatService.ForwardInteractions(requestCtx, c, account, modelName, stream, body)
 		} else {
 			result, interactionID, err = h.geminiCompatService.ForwardInteractionCreate(requestCtx, c, account, modelName, mappedModel, stream, body, bindInteraction)
 		}
@@ -542,6 +551,19 @@ func (h *GatewayHandler) handleGeminiAIStudioPost(c *gin.Context, isDecisions bo
 				inflightRelease = nil
 				go h.reconcileGeminiInteractionUsage(snap, boundInteractionID, handoffInflight)
 			}
+			return
+		}
+
+		if isVertex(account) {
+			if interactionID != "" {
+				bindCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), geminiInteractionBindTimeout)
+				defer cancel()
+				if bindErr := h.geminiCompatService.BindGeminiInteractionAccount(bindCtx, apiKey.GroupID, authSubject.UserID, interactionID, account.ID); bindErr != nil {
+					reqLog.Warn("gemini.interaction.bind_account_failed", zap.String("interaction_id", interactionID), zap.Int64("account_id", account.ID), zap.Error(bindErr))
+				}
+			}
+			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
+			h.recordGeminiAIStudioUsage(c, apiKey, account, subscription, pricingAt, result, body, channelUsageFields, fs.ForceCacheBilling, component, "", attemptFallbackBilling)
 			return
 		}
 

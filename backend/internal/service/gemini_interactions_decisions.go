@@ -166,6 +166,10 @@ func isGeminiAIStudioOAuthAccount(account *Account) bool {
 // GeminiAIStudioEndpointExclusions excludes accounts that cannot serve AI Studio-only
 // endpoints, or excludes every account other than boundAccountID when boundAccountID > 0.
 func (s *GatewayService) GeminiAIStudioEndpointExclusions(ctx context.Context, groupID *int64, boundAccountID int64) (map[int64]struct{}, error) {
+	return s.GeminiEndpointExclusions(ctx, groupID, boundAccountID, IsGeminiAIStudioEndpointAccountType)
+}
+
+func (s *GatewayService) GeminiEndpointExclusions(ctx context.Context, groupID *int64, boundAccountID int64, eligible func(*Account) bool) (map[int64]struct{}, error) {
 	accounts, _, err := s.listSchedulableAccounts(ctx, groupID, PlatformGemini, false)
 	if err != nil {
 		return nil, err
@@ -173,7 +177,7 @@ func (s *GatewayService) GeminiAIStudioEndpointExclusions(ctx context.Context, g
 	excluded := make(map[int64]struct{}, len(accounts))
 	for i := range accounts {
 		account := &accounts[i]
-		keep := IsGeminiAIStudioEndpointAccountType(account)
+		keep := eligible(account)
 		if boundAccountID > 0 {
 			keep = keep && account.ID == boundAccountID
 		}
@@ -1348,71 +1352,66 @@ func isInteractionImageItem(item gjson.Result) bool {
 		strings.TrimSpace(item.Get("url").String()) != ""
 }
 
+// extractGeminiInteractionUsage reads the usage fields returned by Interactions
+// and Decisions, then falls back to GenerateContent usage metadata.
 func extractGeminiInteractionUsage(data []byte) *ClaudeUsage {
-	for _, path := range []string{"interaction.usage", "metadata.total_usage", "total_usage", "usage"} {
+	if !gjson.ValidBytes(data) {
+		return nil
+	}
+	for _, path := range []string{
+		"interaction.usage", "interaction.usage_metadata", "interaction.usageMetadata",
+		"metadata.total_usage", "total_usage", "usage", "usage_metadata", "usageMetadata",
+	} {
 		u := gjson.GetBytes(data, path)
-		if !u.Exists() || !u.IsObject() {
+		if !u.IsObject() {
 			continue
 		}
-		totalInput := int(u.Get("total_input_tokens").Int())
-		totalCached := int(u.Get("total_cached_tokens").Int())
-		totalOutput := int(u.Get("total_output_tokens").Int())
-		totalThoughts := int(u.Get("total_thought_tokens").Int())
-		totalToolUse := int(u.Get("total_tool_use_tokens").Int())
+		input := geminiUsageField(u, "total_input_tokens", "totalInputTokens")
+		cached := geminiUsageField(u, "total_cached_tokens", "totalCachedTokens")
+		output := geminiUsageField(u, "total_output_tokens", "totalOutputTokens")
+		thoughts := geminiUsageField(u, "total_thought_tokens", "totalThoughtTokens")
+		toolUse := geminiUsageField(u, "total_tool_use_tokens", "totalToolUseTokens")
+
+		hasCounters := input.Exists() || cached.Exists() || output.Exists() || thoughts.Exists() || toolUse.Exists()
+		modalityCount := func(item gjson.Result) int {
+			counter := item.Get("tokens")
+			if counter.Type == gjson.Null {
+				counter = geminiUsageField(item, "token_count", "tokenCount")
+			}
+			hasCounters = hasCounters || counter.Exists()
+			return int(counter.Int())
+		}
 
 		textOutputTokens := 0
-		imageTokens := 0
-		audioOutputTokens := 0
-		videoOutputTokens := 0
-		if modalities := u.Get("output_tokens_by_modality"); modalities.Exists() && modalities.IsArray() {
-			modalities.ForEach(func(_, item gjson.Result) bool {
-				count := int(item.Get("tokens").Int())
-				if count == 0 {
-					count = int(item.Get("token_count").Int())
-				}
-				switch strings.ToUpper(strings.TrimSpace(item.Get("modality").String())) {
-				case "TEXT":
-					textOutputTokens += count
-				case "IMAGE":
-					imageTokens += count
-				case "AUDIO":
-					audioOutputTokens += count
-				case "VIDEO":
-					videoOutputTokens += count
-				}
-				return true
-			})
-		}
-
-		audioInputTokens := 0
-		if modalities := u.Get("input_tokens_by_modality"); modalities.Exists() && modalities.IsArray() {
-			modalities.ForEach(func(_, item gjson.Result) bool {
-				if strings.EqualFold(strings.TrimSpace(item.Get("modality").String()), "AUDIO") {
-					count := int(item.Get("tokens").Int())
-					if count == 0 {
-						count = int(item.Get("token_count").Int())
-					}
-					audioInputTokens += count
-				}
-				return true
-			})
-		}
-
-		// Interactions total_input_tokens reflects full prompt context; subtract cached tokens cleanly.
-		inputTokens := max(totalInput-totalCached, 0) + totalToolUse
-		modalityOutputSum := textOutputTokens + imageTokens + audioOutputTokens + videoOutputTokens
-		outputTokens := max(totalOutput, modalityOutputSum) + totalThoughts
-		if inputTokens > 0 || outputTokens > 0 || totalCached > 0 || imageTokens > 0 || audioOutputTokens > 0 || videoOutputTokens > 0 {
-			return &ClaudeUsage{
-				InputTokens:          inputTokens,
-				OutputTokens:         outputTokens,
-				CacheReadInputTokens: totalCached,
-				ImageOutputTokens:    imageTokens,
-				AudioInputTokens:     audioInputTokens,
-				AudioOutputTokens:    audioOutputTokens,
-				VideoOutputTokens:    videoOutputTokens,
+		usage := &ClaudeUsage{}
+		geminiUsageField(u, "output_tokens_by_modality", "outputTokensByModality").ForEach(func(_, item gjson.Result) bool {
+			switch strings.ToUpper(strings.TrimSpace(item.Get("modality").String())) {
+			case "TEXT":
+				textOutputTokens += modalityCount(item)
+			case "IMAGE":
+				usage.ImageOutputTokens += modalityCount(item)
+			case "AUDIO":
+				usage.AudioOutputTokens += modalityCount(item)
+			case "VIDEO":
+				usage.VideoOutputTokens += modalityCount(item)
 			}
+			return true
+		})
+		geminiUsageField(u, "input_tokens_by_modality", "inputTokensByModality").ForEach(func(_, item gjson.Result) bool {
+			if strings.EqualFold(strings.TrimSpace(item.Get("modality").String()), "AUDIO") {
+				usage.AudioInputTokens += modalityCount(item)
+			}
+			return true
+		})
+		if !hasCounters {
+			continue
 		}
+
+		usage.CacheReadInputTokens = int(cached.Int())
+		usage.InputTokens = max(int(input.Int())-usage.CacheReadInputTokens, 0) + int(toolUse.Int())
+		modalityOutputSum := textOutputTokens + usage.ImageOutputTokens + usage.AudioOutputTokens + usage.VideoOutputTokens
+		usage.OutputTokens = max(int(output.Int()), modalityOutputSum) + int(thoughts.Int())
+		return usage
 	}
 	return extractGeminiUsage(data)
 }

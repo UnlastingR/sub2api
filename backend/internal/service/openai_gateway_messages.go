@@ -431,10 +431,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if compatTurnState != "" && req.Header.Get("x-codex-turn-state") == "" {
 			req.Header.Set("x-codex-turn-state", compatTurnState)
 		}
+		if err := s.applyOpenAICodexTicket(ctx, account, upstreamModel, req.Header); err != nil {
+			return nil, err
+		}
 		return req, nil
-	}
-	if err := s.applyOpenAICodexTicket(ctx, account, upstreamModel, upstreamReq.Header); err != nil {
-		return nil, err
 	}
 
 	// 7. Send request
