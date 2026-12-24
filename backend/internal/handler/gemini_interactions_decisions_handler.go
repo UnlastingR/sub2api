@@ -412,7 +412,7 @@ func (h *GatewayHandler) handleGeminiAIStudioPost(c *gin.Context, isDecisions bo
 		}
 		admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 		latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
-		if vetoed || !(service.IsGeminiAIStudioEndpointAccount(latest) || isVertex(latest)) {
+		if vetoed || !service.IsGeminiAIStudioEndpointAccount(latest) && !isVertex(latest) {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
