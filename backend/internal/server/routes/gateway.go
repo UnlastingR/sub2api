@@ -372,6 +372,7 @@ func RegisterGatewayRoutes(
 		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
 		// Gin treats ":" as a param marker, but Gemini uses "{model}:{action}" in the same segment.
 		gemini.POST("/models/*modelAction", h.Gateway.GeminiV1BetaModels)
+		gemini.POST("/interactions", h.Gateway.GeminiV1BetaInteractions)
 		// 显式上下文缓存：网关自管资源 ID 与账号绑定，list/get 只读本地记录。
 		gemini.POST("/cachedContents", h.Gateway.GeminiCachedContentsCreate)
 		gemini.GET("/cachedContents", h.Gateway.GeminiCachedContentsList)
@@ -947,17 +948,21 @@ func compositeGeminiTargetPlatformMiddleware(resolver *service.CompositeRouteRes
 		if ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
 			model := compositeGeminiModelFromParams(c)
 			isUploadRoute := c.Request != nil && (strings.HasPrefix(c.FullPath(), "/upload/") || strings.HasPrefix(c.Request.URL.Path, "/upload/"))
-			if model == "" && !isUploadRoute && c.Request != nil && c.Request.Method == http.MethodPost {
-				body, readErr := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
-				if readErr != nil {
-					if middleware.RejectRequestBodyReadError(c, "middleware.composite_gemini_route", readErr) {
+			if model == "" && !isUploadRoute && c.Request != nil && (c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch) {
+				body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+				if err != nil {
+					if middleware.RejectRequestBodyReadError(c, "middleware.composite_gemini_route", err) {
 						return
 					}
-					middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_gemini_route", readErr)
+					middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_gemini_route", err)
 					return
 				}
-				model = service.ExtractGeminiAIStudioBodyModel(c.FullPath(), body)
 				requestmodel.ResetRequestBody(c.Request, body)
+				model = requestmodel.FromBodyForRoute(c.FullPath(), c.GetHeader("Content-Type"), body)
+				if model == "" {
+					model = service.ExtractGeminiAIStudioBodyModel(c.FullPath(), body)
+				}
+				model = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(model), "models/"))
 			}
 			if model != "" {
 				decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, service.CompositeRouteEndpointGemini)
